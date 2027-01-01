@@ -81,11 +81,55 @@ impl Plugin for TnuaRapier2dPlugin {
 
 /// Add this component to make [`TnuaProximitySensor`] cast a shape instead of a ray.
 ///
+/// The owner's global scale is applied to the shape. A [`ColliderScale`] on the sensor
+/// overrides one on the owner, with the same absolute and relative modes as Rapier.
+///
 /// The [`SharedShape`](parry::shape::SharedShape) can be constructed using the re-exported
 /// [`bevy_rapier2d::parry`], or by constructing a [`Collider`] first and taking it's
 /// [`raw`](Collider::raw) field.
 #[derive(Component)]
 pub struct TnuaRapier2dSensorShape(pub parry::shape::SharedShape);
+
+impl TnuaRapier2dSensorShape {
+    fn scaled(
+        &self,
+        transform: &GlobalTransform,
+        custom: Option<&ColliderScale>,
+        subdivisions: u32,
+    ) -> parry::shape::SharedShape {
+        let scale = match custom {
+            Some(ColliderScale::Absolute(scale)) => *scale,
+            Some(ColliderScale::Relative(scale)) => {
+                *scale * transform.compute_transform().scale.truncate()
+            }
+            None => transform.compute_transform().scale.truncate(),
+        };
+        if scale == Vec2::ONE {
+            return self.0.clone();
+        }
+        let mut collider = Collider::from(self.0.clone());
+        collider.set_scale(scale, subdivisions);
+        collider.raw
+    }
+}
+
+#[test]
+fn sensor_shape_scale() {
+    let shape = TnuaRapier2dSensorShape(Collider::cuboid(1.0, 1.0).raw);
+    let transform = GlobalTransform::from_scale(Vec3::splat(3.0));
+    for (custom, expected) in [
+        (Some(ColliderScale::Relative(Vec2::splat(2.0))), 6.0),
+        (Some(ColliderScale::Absolute(Vec2::splat(2.0))), 2.0),
+        (None, 3.0),
+        (Some(ColliderScale::Absolute(Vec2::ONE)), 1.0),
+    ] {
+        let scaled = shape.scaled(&transform, custom.as_ref(), 10);
+        assert_eq!(
+            Collider::from(scaled).as_cuboid().unwrap().half_extents(),
+            Vec2::splat(expected)
+        );
+    }
+}
 
 impl FromTemplate for TnuaRapier2dSensorShape {
     type Template = TnuaRapier2dSensorShapeTemplate;
@@ -152,17 +196,19 @@ pub(crate) fn get_collider(
 
 #[allow(clippy::type_complexity)]
 fn update_proximity_sensors_system(
-    rapier_context_query: Query<PretendToBeRapierContext>,
+    rapier_context_query: Query<(PretendToBeRapierContext, &RapierConfiguration)>,
     mut sensor_query: Query<(
         &mut TnuaProximitySensor,
         &TnuaSensorOf,
         Option<&TnuaRapier2dSensorShape>,
+        Option<&ColliderScale>,
         Option<&mut TnuaGhostSensor>,
     )>,
     owner_query: Query<(
         &RapierContextEntityLink,
         &GlobalTransform,
         Option<&TnuaRapier2dSensorShape>,
+        Option<&ColliderScale>,
         Option<&TnuaToggle>,
     )>,
     ghost_platforms_query: Query<(), With<TnuaGhostPlatform>>,
@@ -170,23 +216,32 @@ fn update_proximity_sensors_system(
     other_object_query: Query<(&GlobalTransform, &Velocity)>,
 ) {
     sensor_query.par_iter_mut().for_each(
-        |(mut sensor, &TnuaSensorOf(owner_entity), shape, mut ghost_sensor)| {
-            let Ok((rapier_context_entity_link, transform, owner_shape, tnua_toggle)) =
+        |(mut sensor, &TnuaSensorOf(owner_entity), shape, sensor_scale, mut ghost_sensor)| {
+            let Ok((rapier_context_entity_link, transform, owner_shape, owner_scale, tnua_toggle)) =
                 owner_query.get(owner_entity)
             else {
                 return;
             };
-            let shape = shape.or(owner_shape);
             match tnua_toggle.copied().unwrap_or_default() {
                 TnuaToggle::Disabled => return,
                 TnuaToggle::SenseOnly => {}
                 TnuaToggle::Enabled => {}
             }
 
-            let Ok(rapier_context) = rapier_context_query.get(rapier_context_entity_link.0) else {
+            let Ok((rapier_context, config)) =
+                rapier_context_query.get(rapier_context_entity_link.0)
+            else {
                 return;
             };
 
+            // Prepare once per sensor, including when a ghost platform requires repeated casts.
+            let shape = shape.or(owner_shape).map(|shape| {
+                shape.scaled(
+                    transform,
+                    sensor_scale.or(owner_scale),
+                    config.scaled_shape_subdivision,
+                )
+            });
             let cast_origin = transform.transform_point(sensor.cast_origin);
             let cast_direction = sensor.cast_direction;
 
@@ -241,7 +296,7 @@ fn update_proximity_sensors_system(
                 let cast_origin = cast_origin + cast_range_skip * *cast_direction;
                 let cast_range = sensor.cast_range - cast_range_skip;
                 rapier_context.with_query_pipeline(query_filter, |query_pipeline| {
-                    if let Some(TnuaRapier2dSensorShape(shape)) = shape {
+                    if let Some(shape) = &shape {
                         query_pipeline
                             .cast_shape(
                                 cast_origin.truncate(),
